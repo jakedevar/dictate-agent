@@ -37,6 +37,27 @@ pub(crate) struct PasteSelection {
     contents: Contents,
 }
 
+/// Ask on the kept connection. One that failed (X closed it or was restarted)
+/// never works again, and without a focus every dictation is only copied, so
+/// connect anew once.
+fn query_focus(connection: &mut Option<(String, RustConnection)>, display: String) -> Option<u32> {
+    for _ in 0..2 {
+        if connection
+            .as_ref()
+            .is_none_or(|(current, _)| *current != display)
+        {
+            let (conn, _) = x11rb::connect(Some(&display)).ok()?;
+            *connection = Some((display.clone(), conn));
+        }
+        let (_, conn) = connection.as_ref()?;
+        if let Some(reply) = conn.get_input_focus().ok().and_then(|c| c.reply().ok()) {
+            return (reply.focus > 1).then_some(reply.focus);
+        }
+        *connection = None;
+    }
+    None
+}
+
 /// Bound the engine's synchronous stop action even if X11 is unresponsive.
 /// One reusable worker owns the connection; callers fail closed after 8 ms.
 pub fn focused_window() -> Option<u32> {
@@ -49,19 +70,7 @@ pub fn focused_window() -> Option<u32> {
         std::thread::spawn(move || {
             let mut connection: Option<(String, RustConnection)> = None;
             for (display, reply) in rx {
-                if connection
-                    .as_ref()
-                    .is_none_or(|(current, _)| current != &display)
-                {
-                    connection = x11rb::connect(Some(&display))
-                        .ok()
-                        .map(|(conn, _)| (display, conn));
-                }
-                let focus = connection.as_ref().and_then(|(_, conn)| {
-                    let focus = conn.get_input_focus().ok()?.reply().ok()?.focus;
-                    (focus > 1).then_some(focus)
-                });
-                let _ = reply.try_send(focus);
+                let _ = reply.try_send(query_focus(&mut connection, display));
             }
         });
         tx
@@ -702,6 +711,25 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
+    }
+
+    #[test]
+    fn focus_is_found_again_after_the_connection_was_lost() {
+        let server = Server::start();
+        let (other, window) = server.client();
+        focus(&other, window);
+        let mut connection = None;
+        let display = || server.display.clone();
+        assert_eq!(query_focus(&mut connection, display()), Some(window));
+        // Anything that this client owns names it in KillClient.
+        let (_, conn) = connection.as_ref().unwrap();
+        let theirs = conn.generate_id().unwrap();
+        conn.create_pixmap(1, theirs, window, 1, 1)
+            .unwrap()
+            .check()
+            .unwrap();
+        other.kill_client(theirs).unwrap().check().unwrap();
+        assert_eq!(query_focus(&mut connection, display()), Some(window));
     }
 
     #[test]
