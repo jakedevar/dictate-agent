@@ -641,7 +641,7 @@ pub trait StatusNotifier: Send + Sync + 'static {
 
 /// `notify-rust` behind the trait.
 pub struct DesktopNotifier {
-    inner: Mutex<crate::notify::Notifier>,
+    inner: Arc<Mutex<crate::notify::Notifier>>,
 }
 
 impl DesktopNotifier {
@@ -649,31 +649,41 @@ impl DesktopNotifier {
     #[must_use]
     pub fn new(config: &crate::config::NotificationConfig) -> Self {
         Self {
-            inner: Mutex::new(crate::notify::Notifier::new(config)),
+            inner: Arc::new(Mutex::new(crate::notify::Notifier::new(config))),
         }
     }
 }
 
 impl StatusNotifier for DesktopNotifier {
     fn notify(&self, notice: Notice) {
-        let Ok(mut n) = self.inner.lock() else {
-            return;
-        };
-        match notice {
-            Notice::Recording => n.recording(),
-            Notice::Transcribing => n.transcribing(),
-            Notice::Processing(model) => n.processing(&model),
-            Notice::NoSpeech => n.no_speech(),
-            Notice::Cancelled => n.cancelled(),
-            Notice::TimerSet(msg) => n.timer_set(&msg),
-            Notice::Error(msg) => n.error(&msg),
-            Notice::NoteSaved(text) => n.note_saved(&text),
-            Notice::InjectionFailed(msg) => n.injection_failed(&msg),
-            Notice::EditPreview(msg) => n.edit_preview(&msg),
-            Notice::EditError(msg) => n.edit_error(&msg),
-            Notice::MicrophoneMuted => n.microphone_muted(),
-            Notice::Clear => n.clear_status(),
-        }
+        // The D-Bus call behind a notification (`notify-rust`) can block
+        // indefinitely if the desktop notification daemon is wedged or slow.
+        // It must never stall the engine or pipeline threads — the recording
+        // pipeline calls this *before* it enters the select that waits for
+        // stop/cancel, so a hung notification would freeze the session and
+        // make stop and cancel appear dead. Run the call on a detached thread
+        // so `notify` returns immediately regardless of the daemon's health.
+        let inner = self.inner.clone();
+        std::thread::spawn(move || {
+            let Ok(mut n) = inner.lock() else {
+                return;
+            };
+            match notice {
+                Notice::Recording => n.recording(),
+                Notice::Transcribing => n.transcribing(),
+                Notice::Processing(model) => n.processing(&model),
+                Notice::NoSpeech => n.no_speech(),
+                Notice::Cancelled => n.cancelled(),
+                Notice::TimerSet(msg) => n.timer_set(&msg),
+                Notice::Error(msg) => n.error(&msg),
+                Notice::NoteSaved(text) => n.note_saved(&text),
+                Notice::InjectionFailed(msg) => n.injection_failed(&msg),
+                Notice::EditPreview(msg) => n.edit_preview(&msg),
+                Notice::EditError(msg) => n.edit_error(&msg),
+                Notice::MicrophoneMuted => n.microphone_muted(),
+                Notice::Clear => n.clear_status(),
+            }
+        });
     }
 }
 
