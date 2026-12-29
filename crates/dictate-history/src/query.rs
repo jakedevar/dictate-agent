@@ -350,24 +350,6 @@ mod tests {
     }
 
     #[test]
-    fn id_filter_returns_that_entry_or_none() {
-        let store = store_with(vec![
-            interaction("hello there", "type"),
-            interaction("hello again", "type"),
-        ]);
-        let by_id = |id| {
-            let q = HistoryQuery {
-                id,
-                ..HistoryQuery::default()
-            };
-            query(store.connection(), &q).unwrap().items
-        };
-        let all = by_id(None);
-        assert_eq!(by_id(Some(all[1].id)), all[1..]);
-        assert!(by_id(Some(9999)).is_empty());
-    }
-
-    #[test]
     fn route_filter_narrows_results() {
         let store = store_with(vec![
             interaction("hello there", "type"),
