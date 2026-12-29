@@ -62,6 +62,7 @@ no_speech_threshold = 0.6
 language = "auto"
 
 # Optional dictionary/jargon bias. S22 will populate this automatically.
+# Recordings over 30 s get no such hint.
 initial_prompt = ""
 
 # A config written for the Python-era daemon names this by Hugging Face id

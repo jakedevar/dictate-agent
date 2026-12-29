@@ -860,7 +860,9 @@ Dictionary storage defaults to `$XDG_DATA_HOME/dictated/dictionary.db`, supports
 migrations. Default matching rewrites only complete explicit aliases and re-cases
 canonical phrases. Optional fuzzy single-token matching is disabled by default.
 Recognizer bias merges a ranked natural glossary with `whisper.initial_prompt`,
-hard capped at 400 characters/UTF-8 bytes. `SessionOptions.use_dictionary=false`
+hard capped at 400 characters/UTF-8 bytes. Whisper gets no such hint for
+recordings over 30 s; the dictionary still corrects their text afterwards.
+`SessionOptions.use_dictionary=false`
 disables dictionary bias, replacement, and vocabulary access for that session.
 Privacy sessions never increment dictionary hit counts.
 

@@ -307,6 +307,9 @@ fn transcribe_with_model(
     {
         params.set_initial_prompt(prompt);
     }
+    if let Some(tokens) = max_text_context(samples.len()) {
+        params.set_n_max_text_ctx(tokens);
+    }
     model
         .state
         .full(params, samples)
@@ -331,6 +334,15 @@ fn transcribe_with_model(
         language,
         started.elapsed().as_secs_f64() * 1000.0,
     ))
+}
+
+/// Limit on the earlier text shown to Whisper, by number of 16 kHz samples.
+/// Beyond one 30 s window, whisper.cpp shows each window the text of the one
+/// before, which makes it repeat sentences. Zero stops that, but also drops the
+/// initial prompt, so recordings that fit in one window keep the default.
+fn max_text_context(samples: usize) -> Option<i32> {
+    const WINDOW_SAMPLES: usize = 30 * 16_000;
+    (samples > WINDOW_SAMPLES).then_some(0)
 }
 
 fn normalize_language(value: &str) -> Option<String> {
@@ -379,6 +391,15 @@ mod tests {
         assert_eq!(normalize_language("auto"), None);
         assert_eq!(normalize_language("  EN "), Some("EN".to_string()));
         assert_eq!(normalize_language(""), None);
+    }
+
+    #[test]
+    fn earlier_text_is_hidden_only_beyond_one_window() {
+        assert_eq!(max_text_context(0), None);
+        assert_eq!(max_text_context(80_000), None);
+        assert_eq!(max_text_context(480_000), None);
+        assert_eq!(max_text_context(480_001), Some(0));
+        assert_eq!(max_text_context(1_600_000), Some(0));
     }
 
     #[test]
