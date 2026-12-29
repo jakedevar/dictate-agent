@@ -548,9 +548,12 @@ mod tests {
 
     #[test]
     fn a_directory_owned_by_someone_else_is_refused() {
-        // Cannot chown in a test, but `/` is always root's: when the suite
-        // itself runs as root there is nothing to assert.
-        if unsafe { libc::geteuid() } == 0 {
+        // Cannot chown in a test, but `/` is normally root's: when the suite
+        // itself runs as root, or in a sandbox that owns its `/`, there is
+        // nothing to assert.
+        if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/").unwrap())
+            == unsafe { libc::geteuid() }
+        {
             return;
         }
         let err = ensure_private_dir(Path::new("/")).unwrap_err();

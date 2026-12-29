@@ -436,7 +436,14 @@ mod tests {
             .and_then(|builder| builder.build())
         {
             Ok(device) => device,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                ) =>
+            {
+                return
+            }
             Err(error) => panic!("create uinput test device: {error}"),
         };
         let path = virtual_device
