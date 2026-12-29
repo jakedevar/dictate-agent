@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 # sockets nor survives the driver of a card that is not there.
 [ ! -d target/ort ] || export ORT_LIB_LOCATION="$PWD/target/ort"
 if [ ! -e /tmp/.X11-unix ]; then
+    export CARGO_PROFILE_DEV_DEBUG=0 # what is built there may lie in memory
     mkdir -m 1777 /tmp/.X11-unix
     export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
 fi
