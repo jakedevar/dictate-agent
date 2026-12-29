@@ -196,7 +196,8 @@ fn status_config(f: &Fixture, state: &str) -> StatusConfig {
         control_socket: f.path("control.sock"),
         legacy_pid: f.path("dictate.pid"),
         proc_root: f.path("proc"),
-        timeout: Duration::from_millis(150),
+        // Long, so that a busy machine is not taken for a broken systemctl.
+        timeout: Duration::from_secs(5),
     }
 }
 
@@ -286,6 +287,7 @@ fn status_sources_off_starting_ready_cpu_and_legacy() {
 fn slow_systemctl_and_silent_control_are_bounded() {
     let f = Fixture::new();
     let mut config = status_config(&f, "active");
+    config.timeout = Duration::from_millis(150);
     let listener = UnixListener::bind(&config.control_socket).unwrap();
     let server = std::thread::spawn(move || {
         let (_stream, _) = listener.accept().unwrap();
