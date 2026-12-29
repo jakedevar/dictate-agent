@@ -74,6 +74,10 @@ pub fn query(conn: &Connection, q: &HistoryQuery) -> Result<HistoryPage> {
         where_clauses.push("interactions_fts MATCH ?".into());
         binds.push(Box::new(fts_literal_query(text)));
     }
+    if let Some(id) = q.id {
+        where_clauses.push("interactions.id = ?".into());
+        binds.push(Box::new(id));
+    }
     if let Some(route) = &q.route {
         where_clauses.push("route_type = ?".into());
         binds.push(Box::new(route.as_str().to_string()));
@@ -343,6 +347,24 @@ mod tests {
         .unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.total, Some(1));
+    }
+
+    #[test]
+    fn id_filter_returns_that_entry_or_none() {
+        let store = store_with(vec![
+            interaction("hello there", "type"),
+            interaction("hello again", "type"),
+        ]);
+        let by_id = |id| {
+            let q = HistoryQuery {
+                id,
+                ..HistoryQuery::default()
+            };
+            query(store.connection(), &q).unwrap().items
+        };
+        let all = by_id(None);
+        assert_eq!(by_id(Some(all[1].id)), all[1..]);
+        assert!(by_id(Some(9999)).is_empty());
     }
 
     #[test]

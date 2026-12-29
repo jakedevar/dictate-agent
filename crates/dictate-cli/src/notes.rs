@@ -121,7 +121,7 @@ async fn execute(client: &mut Client, args: &Args, limit: Option<u32>, json: boo
         }
         Action::Copy(id) => {
             let note = one(client, *id).await?;
-            let tool = copy_to_clipboard(&note.text)?;
+            let tool = copy_to_clipboard(&note.text, "dictate notes show")?;
             if !json {
                 eprintln!("copied note {id} ({} words) with {tool}", note.word_count);
             }
@@ -162,13 +162,13 @@ fn clipboard_candidates(wayland: bool, x11: bool) -> Vec<(&'static str, &'static
 }
 
 /// Put `text` on the clipboard with the first tool that works; returns its name.
-fn copy_to_clipboard(text: &str) -> Result<&'static str> {
+pub fn copy_to_clipboard(text: &str, instead: &str) -> Result<&'static str> {
     let tools = clipboard_candidates(
         std::env::var_os("WAYLAND_DISPLAY").is_some(),
         std::env::var_os("DISPLAY").is_some(),
     );
     if tools.is_empty() {
-        bail!("no display to copy to (neither WAYLAND_DISPLAY nor DISPLAY is set); use `dictate notes show` instead");
+        bail!("no display to copy to (neither WAYLAND_DISPLAY nor DISPLAY is set); use `{instead}` instead");
     }
     let mut last = None;
     for (program, args) in &tools {
@@ -178,7 +178,7 @@ fn copy_to_clipboard(text: &str) -> Result<&'static str> {
         }
     }
     bail!(
-        "could not copy ({}); install wl-clipboard or xclip, or use `dictate notes show`",
+        "could not copy ({}); install wl-clipboard or xclip, or use `{instead}`",
         last.unwrap_or_default()
     )
 }

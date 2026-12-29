@@ -196,6 +196,7 @@ dictate toggle          # start, or stop-and-transcribe if recording
 dictate cancel          # abandon the session; injects nothing
 dictate tail            # stream events (state_changed, final, error, level)
 dictate history         # past dictations from the interaction log
+dictate copy [N]        # dictation N (default: the newest with a text) to the clipboard
 ```
 
 - Socket: `$XDG_RUNTIME_DIR/dictate-agent/dictated.sock`

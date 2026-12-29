@@ -202,7 +202,7 @@ All commands are objects tagged with `type`.
 | `delete_snippet` | `id` | `snippets_write` |
 | `list_notes` | `query?`, `limit?`, `id?` | `history_read` |
 | `delete_note` | `id` | `history_write` |
-| `query_history` | `query` | `history_read` |
+| `query_history` | `query` (`query.id`: only that entry; an older daemon ignores it, so compare the `id` in the answer) | `history_read` |
 | `get_history_analytics` | — | `history_read` |
 | `purge_history` | — | `history_write` |
 | `transcribe_audio` | `audio`, `options?` | `transcribe_upload` |

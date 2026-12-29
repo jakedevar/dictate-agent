@@ -307,25 +307,56 @@ fn print_history(page: &HistoryPage) {
         println!("no dictations recorded");
         return;
     }
-    for item in &page.items {
+    if let Some(total) = page.total {
+        println!("{} of {total}", page.items.len());
+    }
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    let width = terminal_width().filter(|w| *w > 0).unwrap_or(80);
+    for item in page.items.iter().rev() {
         let text = match item.text.as_deref() {
             // Absent and empty are different facts and must not be collapsed.
             None => "—".to_string(),
             Some("") => "(silence)".to_string(),
-            Some(t) => truncate(t, 68),
+            Some(t) => t.to_string(),
         };
-        println!("{:>6}  {:<8} {}", item.id, item.route.as_str(), text);
+        let age = age((now.as_millis() as u64).saturating_sub(item.ts_ms));
+        println!("\n{}  {age}  {}", item.id, inline(item.route.as_str()));
+        print_wrapped(&text, width);
         if let Some(err) = &item.error {
-            println!("        ! {}", inline(&err.message));
+            print_wrapped(&format!("! {}", inline(&err.message)), width);
         }
     }
-    if let Some(total) = page.total {
-        print!("\n{} of {total}", page.items.len());
-        if let Some(next) = page.next_offset {
-            print!("  (more: --limit N with offset {next})");
+}
+
+fn print_wrapped(text: &str, width: usize) {
+    for line in block(text).lines() {
+        let mut row = String::from(" ");
+        for word in line.split_whitespace() {
+            if row.chars().count() + 1 + word.chars().count() > width {
+                println!("{row}");
+                row = String::from(" ");
+            }
+            row = row + " " + word;
         }
-        println!();
+        println!("{row:2}");
     }
+}
+
+fn age(ms: u64) -> String {
+    match ms / 60_000 {
+        0 => "just now".into(),
+        min @ 1..=59 => format!("{min} min ago"),
+        min @ 60..=1439 => format!("{} h ago", min / 60),
+        1440..=2879 => "1 day ago".into(),
+        min => format!("{} days ago", min / 1440),
+    }
+}
+
+fn terminal_width() -> Option<usize> {
+    let ask = "stty size </dev/tty";
+    let out = std::process::Command::new("sh").args(["-c", ask]).output();
+    let size = String::from_utf8(out.ok()?.stdout).ok()?;
+    size.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Print an event, one line each.
@@ -646,6 +677,15 @@ mod tests {
         let row = truncate("hello\x1b[31m\nworld\r\x07", 68);
         assert!(!row.chars().any(char::is_control), "{row:?}");
         assert!(row.contains("\\x1b"));
+    }
+
+    #[test]
+    fn ages_round_down_to_the_millisecond() {
+        assert_eq!(age(59_999), "just now");
+        assert_eq!(age(60_000), "1 min ago");
+        assert_eq!(age(3_599_999), "59 min ago");
+        assert_eq!(age(86_399_999), "23 h ago");
+        assert_eq!(age(172_799_999), "1 day ago");
     }
 
     #[test]

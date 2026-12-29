@@ -266,6 +266,9 @@ open_str_enum! {
 /// Every field is optional; an empty query returns the most recent page.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct HistoryQuery {
+    /// Restrict to the one entry with this number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
     /// Full-text search over transcripts, matched against the FTS5 index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,

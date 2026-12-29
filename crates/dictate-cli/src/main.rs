@@ -18,7 +18,7 @@ mod safe;
 mod snippet;
 mod upload;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use dictate_proto::{Command, CommandResult, DictationMode, Event, HistoryQuery, SessionOptions};
 
 use crate::client::Client;
@@ -38,6 +38,7 @@ COMMANDS:
     context             Discover the focused app and resolved profile
     tail                Stream events until interrupted
     history             List past dictations, or purge with --purge
+    copy [N]            Copy dictation N of the history (default: the newest with a text)
     dict <ACTION>       list|add|rm|enable|disable|suggest|accept|import|export
     snippet <ACTION>    list|add|rm|enable|disable  (spoken trigger → stored text)
                         add PHRASE --sounds-like ALIASES --app APP
@@ -152,6 +153,7 @@ async fn run() -> Result<i32> {
         }
         "tail" => tail(&mut client, &args).await,
         "history" => history(&mut client, &args).await,
+        "copy" => copy(&mut client, &args.dict_args).await,
         "dict" => dict::run(&mut client, &args.dict_args, args.json).await,
         "snippet" => snippet::run(&mut client, &args.dict_args, args.json).await,
         "notes" => {
@@ -326,6 +328,28 @@ async fn history(client: &mut Client, args: &Args) -> Result<i32> {
     }
 }
 
+async fn copy(client: &mut Client, number: &[String]) -> Result<i32> {
+    let mut query = HistoryQuery::default();
+    if !number.is_empty() {
+        query.id = Some(number.join(" ").parse().context("copy takes one number")?);
+    }
+    let id = query.id;
+    let result = client.request(Command::QueryHistory { query }).await?;
+    if let CommandResult::History(page) = result {
+        for entry in page.items {
+            let text = entry.text.unwrap_or_default();
+            // An older daemon ignores the number and sends its newest entries.
+            if !text.is_empty() && id.is_none_or(|id| id == entry.id) {
+                let tool = notes::copy_to_clipboard(&text, "dictate history")?;
+                let words = text.split_whitespace().count();
+                println!("copied dictation {} ({words} words) with {tool}", entry.id);
+                return Ok(0);
+            }
+        }
+    }
+    bail!("no such dictation, or it has no text (see `dictate history`)")
+}
+
 /// Manage pinned local Whisper models without requiring a running daemon.
 fn model(args: &Args) -> Result<i32> {
     let action = args.model_action.as_deref().unwrap_or("list");
@@ -454,6 +478,7 @@ impl Args {
                 }
                 other if other.starts_with('-') => bail!("unknown option '{other}'"),
                 other if out.command.is_none() => out.command = Some(other.to_string()),
+                _ if out.command.as_deref() == Some("copy") => out.dict_args.push(arg),
                 other if out.command.as_deref() == Some("model") && out.model_action.is_none() => {
                     out.model_action = Some(other.to_string())
                 }

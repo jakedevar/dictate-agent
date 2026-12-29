@@ -35,6 +35,22 @@ fn socket_root() -> PathBuf {
     }
 }
 
+const NEWEST_TEXT: &str = "  two\n\nlines \x1b[31m é\n";
+
+fn history_page() -> dictate_proto::HistoryPage {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let ago = |minutes: u64| now - minutes * 60_000;
+    serde_json::from_value(serde_json::json!({"total": 5, "items": [
+        {"id": 5, "session_id": "s", "ts_ms": ago(0)},
+        {"id": 4, "session_id": "s", "ts_ms": ago(59)},
+        {"id": 3, "session_id": "s", "ts_ms": ago(1439), "text": ""},
+        {"id": 2, "session_id": "s", "ts_ms": ago(2879), "text": NEWEST_TEXT},
+        {"id": 1, "session_id": "s", "ts_ms": ago(2880), "text": "the oldest",
+         "error": {"code": "internal", "message": "no\nsound was heard"}},
+    ]}))
+    .unwrap()
+}
+
 /// A daemon stub that answers the handshake and one command.
 ///
 /// Returns the socket path and a handle that keeps it alive.
@@ -141,6 +157,14 @@ async fn stub_daemon_with_command_count(
                                 ..Default::default()
                             },
                         ))),
+                        Command::QueryHistory { query } => {
+                            let mut page = history_page();
+                            // For number 99 it plays an older daemon, which ignores it.
+                            if let Some(id) = query.id.filter(|id| *id != 99) {
+                                page.items.retain(|e| e.id == id);
+                            }
+                            Ok(CommandResult::History(page))
+                        }
                         other => Err(ProtoError::unsupported_command(other.name())),
                     };
                     let out = match result {
@@ -333,5 +357,95 @@ async fn context_is_one_protocol_request_and_renders_the_resolved_profile() {
         }
     }
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_puts_exactly_the_stored_text_on_the_clipboard_or_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let (socket, server) = stub_daemon(State::Idle).await;
+    let dir = socket.parent().unwrap();
+    let clip = dir.join("clip");
+    let xclip = dir.join("xclip");
+    std::fs::write(&xclip, "#!/bin/sh\ncat > \"$CLIP\"\n").unwrap();
+    std::fs::set_permissions(&xclip, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let copy = |args: &[&str]| {
+        let _ = std::fs::remove_file(&clip);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_dictate"))
+            .arg("copy")
+            .args(args)
+            .env("DICTATE_SOCKET", &socket)
+            .env("PATH", &path)
+            .env("CLIP", &clip)
+            .env("DISPLAY", ":9")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+            std::fs::read_to_string(&clip).ok(),
+        )
+    };
+
+    let (ok, stdout, stderr, copied) = copy(&[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(copied.as_deref(), Some(NEWEST_TEXT));
+    assert_eq!(stdout, "copied dictation 2 (4 words) with xclip\n");
+    assert_eq!(copy(&["1"]).3.as_deref(), Some("the oldest"));
+
+    // Without a text (4, 3), unknown (7), ignored by an older daemon (99), no number.
+    for number in ["4", "3", "7", "99", "abc"] {
+        let (ok, stdout, stderr, copied) = copy(&[number]);
+        assert!(!ok && stdout.is_empty() && !stderr.is_empty(), "{number}");
+        assert_eq!(copied, None, "{number}");
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_shows_whole_texts_within_the_terminal_and_the_newest_last() {
+    use std::os::unix::fs::PermissionsExt;
+    let (socket, server) = stub_daemon(State::Idle).await;
+    // Stands in for the shell that is asked for the width.
+    let dir = socket.parent().unwrap();
+    let sh = dir.join("sh");
+    std::fs::write(&sh, "#!/bin/sh\necho 50 24\n").unwrap();
+    std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dictate"))
+        .arg("history")
+        .env("DICTATE_SOCKET", &socket)
+        .env("PATH", dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    // The empty line inside a text is indented too, unlike one between entries.
+    let want = "5 of 5
+
+1  2 days ago  type
+  the oldest
+  ! no\\x0asound was
+  heard
+
+2  1 day ago  type
+  two
+\x20\x20
+  lines \\x1b[31m é
+
+3  23 h ago  type
+  (silence)
+
+4  59 min ago  type
+  —
+
+5  just now  type
+  —
+";
+    assert_eq!(stdout, want);
+    let (_, stdout, _) = run_dictate(&socket, &["history", "--json"]).await;
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["items"][0]["id"], 5, "{stdout}");
     server.abort();
 }

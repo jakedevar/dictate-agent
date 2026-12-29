@@ -455,6 +455,16 @@ fn golden_command_crud() {
             "query": {"text": "kubernetes", "limit": 50, "order": "desc"}
         }),
     );
+    pin(
+        "query_history_by_id",
+        Command::QueryHistory {
+            query: HistoryQuery {
+                id: Some(702),
+                ..Default::default()
+            },
+        },
+        json!({"type": "query_history", "query": {"id": 702, "order": "desc"}}),
+    );
 }
 
 // ---------------------------------------------------------------------------
