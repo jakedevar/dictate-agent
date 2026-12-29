@@ -3,16 +3,17 @@
 //! Clipboard managers use another client and cannot acknowledge delivery.
 //! Clients using a separate clipboard connection conservatively time out.
 //! A toolkit destination (GTK4 Ghostty) queries TARGETS right after the claim
-//! and treats the clipboard as empty until answered, so Ctrl+V waits for that
-//! query (`await_destination_formats`, issue #3133).
+//! and treats the clipboard as empty until answered, so Ctrl+V waits until the
+//! window has caught up
+//! (`await_destination_formats`, issue #3133).
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, SelectionNotifyEvent,
-    SelectionRequestEvent, WindowClass, SELECTION_NOTIFY_EVENT,
+    Atom, AtomEnum, ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, PropMode,
+    SelectionNotifyEvent, SelectionRequestEvent, WindowClass, SELECTION_NOTIFY_EVENT,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -78,6 +79,57 @@ pub fn focused_window() -> Option<u32> {
     let (tx, rx) = mpsc::sync_channel(1);
     worker.try_send((display, tx)).ok()?;
     rx.recv_timeout(Duration::from_millis(8)).ok().flatten()
+}
+
+/// The `_NET_WM_PING` of a window that lists it in `WM_PROTOCOLS`.
+struct Ping {
+    window: u32,
+    root: u32,
+    protocols: Atom,
+    ping: Atom,
+}
+
+impl Ping {
+    fn new(conn: &RustConnection, window: u32) -> Result<Option<Self>> {
+        use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+        let protocols = conn.intern_atom(false, b"WM_PROTOCOLS")?.reply()?.atom;
+        let ping = conn.intern_atom(false, b"_NET_WM_PING")?.reply()?.atom;
+        let listed = conn
+            .get_property(false, window, protocols, AtomEnum::ATOM, 0, 64)?
+            .reply()?;
+        if !listed
+            .value32()
+            .is_some_and(|mut all| all.any(|a| a == ping))
+        {
+            return Ok(None);
+        }
+        // The window sends its answer to the root window.
+        let root = conn.query_tree(window)?.reply()?.root;
+        let events = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+        conn.change_window_attributes(root, &events)?.check()?;
+        Ok(Some(Self {
+            window,
+            root,
+            protocols,
+            ping,
+        }))
+    }
+
+    /// `number` travels in the timestamp, which the answer repeats.
+    fn send(&self, conn: &RustConnection, number: u32) -> Result<()> {
+        let data = [self.ping, number, self.window, 0, 0];
+        let event = ClientMessageEvent::new(32, self.window, self.protocols, data);
+        conn.send_event(false, self.window, EventMask::NO_EVENT, event)?
+            .check()?;
+        Ok(())
+    }
+
+    fn answers(&self, event: &ClientMessageEvent, number: u32) -> bool {
+        event.window == self.root
+            && event.type_ == self.protocols
+            && event.format == 32
+            && event.data.as_data32()[..3] == [self.ping, number, self.window]
+    }
 }
 
 impl PasteSelection {
@@ -285,21 +337,32 @@ impl PasteSelection {
         self.send_chord(destination, 0x76)
     }
 
-    /// How long to wait for the destination to learn what the clipboard offers
-    /// before sending Ctrl+V.
+    /// How long to wait for a destination that cannot answer a ping to learn
+    /// what the clipboard offers before sending Ctrl+V.
     const FORMATS_GRACE: Duration = Duration::from_millis(200);
     /// Let the toolkit's main loop consume a TARGETS reply before the key.
     const FORMATS_SETTLE: Duration = Duration::from_millis(40);
+    /// How long a window may be busy before we give up without sending a key.
+    const PING_PATIENCE: Duration = Duration::from_secs(5);
 
-    /// Ctrl+V is sent right after the claim. A GTK4 client (Ghostty) learns the
-    /// new owner's formats asynchronously, through a TARGETS request that the
-    /// transfer loop would only answer after the key was sent. Its paste action
-    /// then sees no text on the clipboard and forwards a raw 0x16 to the pty
-    /// (issue #3133). So answer the destination's format query first. Clients
-    /// that never query (xterm) cost at most `FORMATS_GRACE`; the guarded
-    /// serving rules and the no-retry policy are unchanged.
+    /// A GTK4 client (Ghostty) learns the new owner's formats through a TARGETS
+    /// request after the claim. When Ctrl+V comes before the answer, its paste
+    /// action sees no text and forwards a raw 0x16 to the pty (issue #3133).
+    ///
+    /// A busy window asks late, so a fixed wait loses the dictation. A window
+    /// answers a _NET_WM_PING only after everything that came before it: ping
+    /// after the claim, again after each reply, and send the key when the last
+    /// ping is answered. A window that knows no ping gets the key after
+    /// `FORMATS_GRACE`. The serving rules and the no-retry policy are unchanged.
     pub(crate) fn await_destination_formats(&self, destination: u32) -> Result<()> {
-        let deadline = Instant::now() + Self::FORMATS_GRACE;
+        let ping = Ping::new(&self.conn, destination)?;
+        let mut deadline = Instant::now() + Self::FORMATS_GRACE;
+        let mut sent = 0;
+        if let Some(ping) = &ping {
+            deadline = Instant::now() + Self::PING_PATIENCE;
+            sent = 1;
+            ping.send(&self.conn, sent)?;
+        }
         while Instant::now() < deadline {
             match self.conn.poll_for_event()? {
                 Some(Event::SelectionRequest(request)) if request.selection == self.selection => {
@@ -309,7 +372,21 @@ impl PasteSelection {
                     }
                     let is_targets = request.target == self.targets;
                     self.serve_guarded(request, destination)?;
+                    if let Some(ping) = &ping {
+                        sent += 1;
+                        ping.send(&self.conn, sent)?;
+                        continue;
+                    }
                     if is_targets {
+                        std::thread::sleep(Self::FORMATS_SETTLE);
+                    }
+                    return Ok(());
+                }
+                Some(Event::ClientMessage(event))
+                    if ping.as_ref().is_some_and(|ping| ping.answers(&event, sent)) =>
+                {
+                    // More than one ping: it asked, and has the reply now.
+                    if sent > 1 {
                         std::thread::sleep(Self::FORMATS_SETTLE);
                     }
                     return Ok(());
@@ -318,6 +395,9 @@ impl PasteSelection {
                 Some(_) => {}
                 None => std::thread::sleep(Duration::from_millis(1)),
             }
+        }
+        if ping.is_some() {
+            bail!("Dictation copied: the window does not respond");
         }
         Ok(())
     }
@@ -1117,6 +1197,72 @@ mod tests {
             "Ctrl+V reached the destination before its TARGETS answer"
         );
         assert!(known.load(SeqCst));
+    }
+
+    /// A window that hangs from before the claim: it must not get the key until
+    /// it has asked and has the answer, however long it takes; one that never
+    /// answers gets none.
+    #[test]
+    fn busy_window_gets_the_key_only_after_it_caught_up() {
+        let server = Server::start();
+        for busy in [Duration::from_millis(600), Duration::from_secs(6)] {
+            let (window_conn, window) = server.client();
+            select_key_events(&window_conn, window);
+            let protocols = atom(&window_conn, b"WM_PROTOCOLS");
+            let ping = atom(&window_conn, b"_NET_WM_PING");
+            window_conn
+                .change_property32(
+                    PropMode::REPLACE,
+                    window,
+                    protocols,
+                    AtomEnum::ATOM,
+                    &[ping],
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            focus(&window_conn, window);
+            let paste = server.paste("synthetic dictation");
+            paste.claim(paste.owner().unwrap()).unwrap();
+            let sender = std::thread::spawn(move || paste.send_paste(window).map_err(|_| ()));
+            std::thread::sleep(busy);
+            // What GTK does on the owner change that waited in its queue.
+            window_conn
+                .convert_selection(
+                    window,
+                    atom(&window_conn, b"CLIPBOARD"),
+                    atom(&window_conn, b"TARGETS"),
+                    atom(&window_conn, b"TEST_RESULT"),
+                    CURRENT_TIME,
+                )
+                .unwrap();
+            let root = window_conn.setup().roots[0].root;
+            let mut known = false;
+            let mut keyed = None;
+            while !sender.is_finished() || window_conn.poll_for_event().unwrap().is_some() {
+                match window_conn.poll_for_event().unwrap() {
+                    Some(Event::ClientMessage(mut event)) => {
+                        event.window = root;
+                        let to = EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT;
+                        window_conn
+                            .send_event(false, root, to, event)
+                            .unwrap()
+                            .check()
+                            .unwrap();
+                    }
+                    Some(Event::SelectionNotify(event)) => known = event.property != NONE,
+                    Some(Event::KeyPress(_)) => keyed = keyed.or(Some(known)),
+                    _ => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            if busy < PasteSelection::PING_PATIENCE {
+                assert_eq!(sender.join().unwrap(), Ok(true));
+                assert_eq!(keyed, Some(true), "key before the formats were known");
+            } else {
+                assert_eq!(sender.join().unwrap(), Err(()));
+                assert_eq!(keyed, None, "a key for a window that did not answer");
+            }
+        }
     }
 
     #[test]
