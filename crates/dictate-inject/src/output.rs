@@ -199,10 +199,28 @@ impl X11Injector {
     /// Never restore or retry after an uncertain key send or transfer timeout.
     /// Keeping the dictation owned prevents a delayed Ctrl+V from pasting the
     /// previous clipboard. A concurrent copy always retains ownership.
+    ///
+    /// Returns when the text is delivered. The old clipboard comes back a
+    /// little later, under the same lock, so that the next one waits for it.
     fn paste_transaction(
         &self,
         text: &str,
         destination: Option<Option<u32>>,
+    ) -> Result<InjectMethod> {
+        let (this, text) = (self.clone(), text.to_owned());
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = this.paste_and_restore(&text, destination, &tell);
+            let _ = tell.send(result);
+        });
+        told.recv().context("paste worker stopped")?
+    }
+
+    fn paste_and_restore(
+        &self,
+        text: &str,
+        destination: Option<Option<u32>>,
+        tell: &std::sync::mpsc::Sender<Result<InjectMethod>>,
     ) -> Result<InjectMethod> {
         let _guard = self
             .clipboard
@@ -225,6 +243,10 @@ impl X11Injector {
             paste.transfer_to(expected.unwrap())
         });
         if result.is_ok() {
+            let _ = tell.send(Ok(InjectMethod::Paste));
+            if let Err(error) = paste.serve_late_reads(expected.unwrap()) {
+                warn!("text pasted; late reads failed: {error}");
+            }
             if let Err(error) = paste.restore(saved) {
                 warn!("text pasted; clipboard restoration failed: {error}");
             }

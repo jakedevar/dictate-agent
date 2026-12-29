@@ -185,7 +185,9 @@ impl X11Injector {
             }
             sent => {
                 // A failed send may still have queued Ctrl+V. Never retry.
-                let result = sent.and_then(|_| paste.transfer_to(selection.window));
+                let result = sent
+                    .and_then(|_| paste.transfer_to(selection.window))
+                    .and_then(|()| paste.serve_late_reads(selection.window));
                 let restored = paste.restore(saved);
                 if result.is_ok() {
                     if let Err(error) = restored {

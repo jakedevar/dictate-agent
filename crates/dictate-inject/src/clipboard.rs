@@ -573,6 +573,31 @@ impl PasteSelection {
         Err(anyhow!("paste unconfirmed; no typing retry"))
     }
 
+    /// How long the destination may still ask after the first delivery.
+    const LATE_READS: Duration = Duration::from_secs(1);
+
+    /// The first delivery need not be the paste: Chrome looks at the text some
+    /// 10 ms before it reads what it pastes, and got the restored clipboard.
+    /// Go on offering the dictation for a while; a new copy ends it.
+    pub(crate) fn serve_late_reads(&self, destination: u32) -> Result<()> {
+        let deadline = Instant::now() + Self::LATE_READS;
+        while Instant::now() < deadline {
+            match self.conn.poll_for_event()? {
+                Some(Event::SelectionRequest(request)) if request.selection == self.selection => {
+                    if self.same_client(request.requestor, destination) {
+                        self.serve(request)?;
+                    } else {
+                        self.refuse(request)?;
+                    }
+                }
+                Some(Event::SelectionClear(_)) => return Ok(()),
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        Ok(())
+    }
+
     /// Copy intentionally hands ownership to the destination. Reclaim only
     /// the observed copy owner (or our marker), atomically; another copy wins.
     pub(crate) fn restore_after_copy(
@@ -1263,6 +1288,36 @@ mod tests {
                 assert_eq!(keyed, None, "a key for a window that did not answer");
             }
         }
+    }
+
+    /// Chrome reads the text once before the read that it pastes.
+    #[test]
+    fn destination_that_reads_twice_gets_the_dictation_twice() {
+        let server = Server::start();
+        let (destination, window) = server.client();
+        focus(&destination, window);
+        let paste = server.paste("synthetic dictation");
+        paste.claim(NONE).unwrap();
+        let sender = std::thread::spawn(move || {
+            paste.transfer_to(window).unwrap();
+            paste.serve_late_reads(window).unwrap();
+        });
+        let utf8 = atom(&destination, b"UTF8_STRING");
+        for _ in 0..2 {
+            let read = request(&destination, window, utf8, false);
+            assert_eq!(read.data, b"synthetic dictation");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // A new copy ends the wait at once.
+        let started = Instant::now();
+        let clipboard = atom(&destination, b"CLIPBOARD");
+        destination
+            .set_selection_owner(window, clipboard, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        sender.join().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[test]

@@ -340,6 +340,8 @@ fn run_smoke(display: &str) {
         children.xterm.wait().unwrap();
         fs::remove_file(output).unwrap();
         let _ = fs::remove_file(&ready);
+        // The old clipboard comes back a second after the delivery.
+        thread::sleep(Duration::from_millis(1200));
         match case {
             "empty" => {
                 assert!(matches!(
